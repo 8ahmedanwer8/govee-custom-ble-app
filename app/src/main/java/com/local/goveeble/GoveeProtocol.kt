@@ -47,11 +47,11 @@ object GoveeProtocol {
         return buildPacket(0x04, clamped)
     }
 
-    /** Direct RGB color. */
+    /** Direct RGB color (H6008 / H600B RGBWW bulbs use subcommand 0x0D). */
     fun rgb(r: Int, g: Int, b: Int): ByteArray =
         buildPacket(
             0x05,
-            0x02,
+            0x0D,
             r.coerceIn(0, 255),
             g.coerceIn(0, 255),
             b.coerceIn(0, 255)
@@ -61,15 +61,15 @@ object GoveeProtocol {
         rgb(Color.red(colorInt), Color.green(colorInt), Color.blue(colorInt))
 
     /**
-     * Warm-to-Cool white mode (2700K..6500K) using Govee RGBWW white channel:
-     * 33 05 02 FF FF FF 01 <warmR> <warmG> <warmB> ... <checksum>
+     * Warm-to-Cool white mode (2700K..6500K) using Govee H6008/H600B white channel:
+     * 33 05 0D FF FF FF 01 <warmR> <warmG> <warmB> ... <checksum>
      */
     fun whiteKelvin(kelvin: Int): ByteArray {
         val k = kelvin.coerceIn(2700, 6500)
         val (r, g, b) = kelvinToRgb(k)
         return buildPacket(
             0x05,
-            0x02,
+            0x0D,
             0xFF,
             0xFF,
             0xFF,

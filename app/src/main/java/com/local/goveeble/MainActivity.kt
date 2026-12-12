@@ -80,8 +80,14 @@ class MainActivity : AppCompatActivity() {
         updateBatteryBanner()
     }
 
+    override fun onStop() {
+        ble.disconnectSession()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         ble.stopScan()
+        ble.disconnectSession()
         bleExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -381,7 +387,7 @@ class MainActivity : AppCompatActivity() {
         }
         setStatus("Sending...")
         bleExecutor.execute {
-            val ok = ble.sendPacketsBlocking(mac, packets, timeoutSeconds = 10L)
+            val ok = ble.sendWithSessionBlocking(mac, packets, timeoutSeconds = 10L)
             runOnUiThread {
                 setStatus(if (ok) successMsg else "Could not reach bulb over Bluetooth")
             }

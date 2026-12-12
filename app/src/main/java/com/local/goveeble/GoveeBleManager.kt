@@ -30,8 +30,8 @@ data class ScannedBulb(
 
 /**
  * Lightweight Android BLE manager for Govee H6008 bulbs.
- * Automatically performs Govee's encrypted session handshake (e701/e702 + AES-ECB/RC4),
- * falling back to plaintext for older non-encrypted Govee bulbs.
+ * - Supports a persistent encrypted session for instant interactive UI control.
+ * - Supports one-shot blocking sends for background AlarmManager timers.
  */
 @SuppressLint("MissingPermission")
 class GoveeBleManager(private val context: Context) {
@@ -42,7 +42,16 @@ class GoveeBleManager(private val context: Context) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = bluetoothManager.adapter
 
+    private val bleLock = Any()
     private var activeScanCallback: ScanCallback? = null
+
+    // Persistent interactive session state
+    private var sessionGatt: BluetoothGatt? = null
+    private var sessionMac: String? = null
+    private var sessionWriteChar: BluetoothGattCharacteristic? = null
+    private var sessionKey: ByteArray? = null
+    private var sessionReady: Boolean = false
+    private var writeAckLatch: CountDownLatch? = null
 
     fun isBluetoothEnabled(): Boolean = adapter?.isEnabled == true
 
@@ -109,30 +118,109 @@ class GoveeBleManager(private val context: Context) {
         }
     }
 
-    private enum class Stage {
-        ENABLING_NOTIFY,
-        HANDSHAKE_STEP1,
-        HANDSHAKE_STEP2,
-        SENDING_COMMANDS,
-        DONE
+    fun disconnectSession() {
+        synchronized(bleLock) {
+            closeSessionLocked()
+        }
+    }
+
+    private fun closeSessionLocked() {
+        sessionReady = false
+        sessionWriteChar = null
+        sessionKey = null
+        sessionMac = null
+        try {
+            sessionGatt?.disconnect()
+            sessionGatt?.close()
+        } catch (_: Exception) {
+        }
+        sessionGatt = null
     }
 
     /**
-     * Connects to [macAddress], subscribes to ...2b10 notifications, negotiates a
-     * Govee encrypted session key via e701/e702, writes all [packets] (encrypted with
-     * session key, or plaintext fallback), then cleanly disconnects.
+     * Sends [packets] using the persistent encrypted BLE session (connecting & handshaking
+     * automatically if not already connected). Safe to call from a background thread.
+     */
+    fun sendWithSessionBlocking(
+        macAddress: String,
+        packets: List<ByteArray>,
+        timeoutSeconds: Long = 10L
+    ): Boolean = synchronized(bleLock) {
+        if (!sessionReady || sessionMac != macAddress || sessionGatt == null || sessionWriteChar == null) {
+            if (!connectAndHandshakeLocked(macAddress, timeoutSeconds)) {
+                return@synchronized false
+            }
+        }
+
+        val gatt = sessionGatt ?: return@synchronized false
+        val ch = sessionWriteChar ?: return@synchronized false
+        val key = sessionKey
+
+        for ((idx, plain) in packets.withIndex()) {
+            val wire = if (key != null) GoveeCrypto.encryptFrame(key, plain) else plain
+            Log.d(tag, "TX[$idx] enc=${key != null} plain=[${plain.toHex()}] wire=[${wire.toHex()}]")
+            val latch = CountDownLatch(1)
+            writeAckLatch = latch
+            if (!writeCharacteristicCompat(gatt, ch, wire)) {
+                Log.e(tag, "writeCharacteristic failed; resetting session")
+                closeSessionLocked()
+                return@synchronized false
+            }
+            latch.await(2, TimeUnit.SECONDS)
+            if (idx + 1 < packets.size) {
+                Thread.sleep(90L)
+            }
+        }
+        true
+    }
+
+    /**
+     * One-shot send for background TimerService: connects, sends, then disconnects cleanly.
      */
     fun sendPacketsBlocking(
         macAddress: String,
         packets: List<ByteArray>,
         timeoutSeconds: Long = 15L
-    ): Boolean {
+    ): Boolean = synchronized(bleLock) {
+        try {
+            closeSessionLocked()
+            if (!connectAndHandshakeLocked(macAddress, timeoutSeconds)) {
+                return@synchronized false
+            }
+            val gatt = sessionGatt ?: return@synchronized false
+            val ch = sessionWriteChar ?: return@synchronized false
+            val key = sessionKey
+            for ((idx, plain) in packets.withIndex()) {
+                val wire = if (key != null) GoveeCrypto.encryptFrame(key, plain) else plain
+                Log.d(tag, "TX_BG[$idx] enc=${key != null} plain=[${plain.toHex()}]")
+                val latch = CountDownLatch(1)
+                writeAckLatch = latch
+                if (!writeCharacteristicCompat(gatt, ch, wire)) {
+                    return@synchronized false
+                }
+                latch.await(2, TimeUnit.SECONDS)
+                Thread.sleep(150L)
+            }
+            true
+        } finally {
+            closeSessionLocked()
+        }
+    }
+
+    private enum class HandshakeStage {
+        ENABLING_NOTIFY,
+        HANDSHAKE_STEP1,
+        HANDSHAKE_STEP2,
+        READY
+    }
+
+    private fun connectAndHandshakeLocked(macAddress: String, timeoutSeconds: Long): Boolean {
+        closeSessionLocked()
         val btAdapter = adapter
         if (btAdapter == null || !btAdapter.isEnabled) {
             Log.e(tag, "Bluetooth is disabled or unavailable")
             return false
         }
-
         val device: BluetoothDevice = try {
             btAdapter.getRemoteDevice(macAddress)
         } catch (e: IllegalArgumentException) {
@@ -140,120 +228,96 @@ class GoveeBleManager(private val context: Context) {
             return false
         }
 
-        val doneLatch = CountDownLatch(1)
-        var succeeded = false
-        var gattRef: BluetoothGatt? = null
-        var writeCharRef: BluetoothGattCharacteristic? = null
-        var stage = Stage.ENABLING_NOTIFY
-        var sessionKey: ByteArray? = null
-        var nextIndex = 0
-        var handshakeTimeoutRunnable: Runnable? = null
+        val readyLatch = CountDownLatch(1)
+        var stage = HandshakeStage.ENABLING_NOTIFY
+        var timeoutRunnable: Runnable? = null
 
-        fun cancelHandshakeTimeout() {
-            handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            handshakeTimeoutRunnable = null
+        fun cancelTimeout() {
+            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            timeoutRunnable = null
         }
 
-        fun sendNextCommand(gatt: BluetoothGatt) {
-            val ch = writeCharRef ?: run {
-                doneLatch.countDown()
-                return
-            }
-            if (nextIndex >= packets.size) {
-                stage = Stage.DONE
-                succeeded = true
-                // Brief pause so final WRITE_NO_RESPONSE flushes before disconnect
-                mainHandler.postDelayed({ doneLatch.countDown() }, 180L)
-                return
-            }
-            val plain = packets[nextIndex]
-            nextIndex++
-            val key = sessionKey
-            val wirePayload = if (key != null) {
-                GoveeCrypto.encryptFrame(key, plain)
-            } else {
-                plain
-            }
-            Log.d(tag, "TX cmd[${nextIndex - 1}] enc=${key != null} plain=[${plain.toHex()}] wire=[${wirePayload.toHex()}]")
-            if (!writeCharacteristicCompat(gatt, ch, wirePayload)) {
-                Log.e(tag, "writeCharacteristic failed at cmd ${nextIndex - 1}")
-                doneLatch.countDown()
-            }
+        fun markReady() {
+            cancelTimeout()
+            stage = HandshakeStage.READY
+            sessionReady = true
+            sessionMac = macAddress
+            readyLatch.countDown()
         }
 
-        fun startHandshakeStep1(gatt: BluetoothGatt) {
-            val ch = writeCharRef ?: run {
-                doneLatch.countDown()
+        fun startStep1(gatt: BluetoothGatt) {
+            val ch = sessionWriteChar ?: run {
+                readyLatch.countDown()
                 return
             }
-            stage = Stage.HANDSHAKE_STEP1
+            stage = HandshakeStage.HANDSHAKE_STEP1
             val step1 = GoveeCrypto.handshakeStep1()
             Log.d(tag, "TX handshake e701 wire=[${step1.toHex()}]")
             if (!writeCharacteristicCompat(gatt, ch, step1)) {
-                Log.e(tag, "Failed to write handshake step 1")
-                doneLatch.countDown()
+                readyLatch.countDown()
                 return
             }
-            // If bulb doesn't reply with an encrypted handshake within 1.5s, fall back to plaintext
             val fallback = Runnable {
-                if (stage == Stage.HANDSHAKE_STEP1) {
-                    Log.w(tag, "No handshake reply within 1.5s; falling back to plaintext")
-                    stage = Stage.SENDING_COMMANDS
-                    sendNextCommand(gatt)
+                if (stage == HandshakeStage.HANDSHAKE_STEP1) {
+                    Log.w(tag, "No handshake reply within 1.5s; using plaintext")
+                    sessionKey = null
+                    markReady()
                 }
             }
-            handshakeTimeoutRunnable = fallback
+            timeoutRunnable = fallback
             mainHandler.postDelayed(fallback, 1500L)
         }
 
-        fun handleNotification(gatt: BluetoothGatt, raw: ByteArray) {
-            Log.d(tag, "RX notify (${raw.size}B) raw=[${raw.toHex()}] stage=$stage")
+        fun handleNotify(gatt: BluetoothGatt, raw: ByteArray) {
             if (raw.size != 20) return
-
-            if (stage == Stage.HANDSHAKE_STEP1) {
-                val dec = GoveeCrypto.decryptFrame(GoveeCrypto.PSK, raw)
-                Log.d(tag, "RX notify PSK-decrypted=[${dec.toHex()}] xorOk=${GoveeCrypto.hasValidChecksum(dec)}")
-                val op0 = dec[0].toInt() and 0xFF
-                val op1 = dec[1].toInt() and 0xFF
-                if (op0 == 0xE7 && (op1 == 0x01 || op1 == 0x02)) {
-                    cancelHandshakeTimeout()
-                    sessionKey = dec.copyOfRange(2, 18)
-                    Log.i(tag, "Negotiated sessionKey=[${sessionKey!!.toHex()}]")
-                    stage = Stage.HANDSHAKE_STEP2
-                    val ch = writeCharRef ?: return
-                    val step2 = GoveeCrypto.handshakeStep2()
-                    Log.d(tag, "TX handshake e702 wire=[${step2.toHex()}]")
-                    if (!writeCharacteristicCompat(gatt, ch, step2)) {
-                        Log.e(tag, "Failed to write handshake step 2")
-                        doneLatch.countDown()
+            when (stage) {
+                HandshakeStage.HANDSHAKE_STEP1 -> {
+                    val dec = GoveeCrypto.decryptFrame(GoveeCrypto.PSK, raw)
+                    Log.d(tag, "RX e701 dec=[${dec.toHex()}] xorOk=${GoveeCrypto.hasValidChecksum(dec)}")
+                    if ((dec[0].toInt() and 0xFF) == 0xE7) {
+                        cancelTimeout()
+                        sessionKey = dec.copyOfRange(2, 18)
+                        Log.i(tag, "Negotiated sessionKey=[${sessionKey!!.toHex()}]")
+                        stage = HandshakeStage.HANDSHAKE_STEP2
+                        val ch = sessionWriteChar ?: return
+                        val step2 = GoveeCrypto.handshakeStep2()
+                        Log.d(tag, "TX handshake e702")
+                        writeCharacteristicCompat(gatt, ch, step2)
                     }
                 }
-            } else if (stage == Stage.HANDSHAKE_STEP2) {
-                val decPsk = GoveeCrypto.decryptFrame(GoveeCrypto.PSK, raw)
-                Log.d(tag, "RX step2 PSK-decrypted=[${decPsk.toHex()}]")
-                stage = Stage.SENDING_COMMANDS
-                mainHandler.postDelayed({ sendNextCommand(gatt) }, 100L)
+                HandshakeStage.HANDSHAKE_STEP2 -> {
+                    val dec = GoveeCrypto.decryptFrame(GoveeCrypto.PSK, raw)
+                    Log.d(tag, "RX e702 dec=[${dec.toHex()}]")
+                    markReady()
+                }
+                HandshakeStage.READY -> {
+                    val k = sessionKey
+                    if (k != null) {
+                        val dec = GoveeCrypto.decryptFrame(k, raw)
+                        Log.d(tag, "RX ack dec=[${dec.toHex()}]")
+                    }
+                }
+                else -> {}
             }
         }
 
-        val gattCallback = object : BluetoothGattCallback() {
+        val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 Log.d(tag, "onConnectionStateChange status=$status newState=$newState")
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    doneLatch.countDown()
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    sessionReady = false
+                    writeAckLatch?.countDown()
+                    readyLatch.countDown()
                     return
                 }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     gatt.discoverServices()
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    doneLatch.countDown()
                 }
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                Log.d(tag, "onServicesDiscovered status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    doneLatch.countDown()
+                    readyLatch.countDown()
                     return
                 }
                 val service = gatt.getService(GoveeProtocol.SERVICE_UUID)
@@ -263,35 +327,28 @@ class GoveeBleManager(private val context: Context) {
                     ?: gatt.services.firstNotNullOfOrNull { it.getCharacteristic(GoveeProtocol.NOTIFY_CHAR_UUID) }
 
                 if (writeCh == null) {
-                    Log.e(tag, "Govee write characteristic ...2b11 not found")
-                    doneLatch.countDown()
+                    Log.e(tag, "Write characteristic ...2b11 not found")
+                    readyLatch.countDown()
                     return
                 }
-                writeCharRef = writeCh
+                sessionWriteChar = writeCh
 
                 if (notifyCh != null) {
                     gatt.setCharacteristicNotification(notifyCh, true)
                     val cccd = notifyCh.getDescriptor(cccdUuid)
                     if (cccd != null) {
-                        stage = Stage.ENABLING_NOTIFY
-                        if (!writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
-                            Log.w(tag, "CCCD write failed; starting handshake directly")
-                            startHandshakeStep1(gatt)
+                        stage = HandshakeStage.ENABLING_NOTIFY
+                        if (writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                            return
                         }
-                        return
                     }
                 }
-                startHandshakeStep1(gatt)
+                startStep1(gatt)
             }
 
-            override fun onDescriptorWrite(
-                gatt: BluetoothGatt,
-                descriptor: BluetoothGattDescriptor,
-                status: Int
-            ) {
-                Log.d(tag, "onDescriptorWrite status=$status")
-                if (stage == Stage.ENABLING_NOTIFY) {
-                    mainHandler.postDelayed({ startHandshakeStep1(gatt) }, 100L)
+            override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                if (stage == HandshakeStage.ENABLING_NOTIFY) {
+                    mainHandler.postDelayed({ startStep1(gatt) }, 80L)
                 }
             }
 
@@ -300,17 +357,14 @@ class GoveeBleManager(private val context: Context) {
                 characteristic: BluetoothGattCharacteristic,
                 value: ByteArray
             ) {
-                handleNotification(gatt, value)
+                handleNotify(gatt, value)
             }
 
             @Deprecated("Deprecated in Android 13+")
             @Suppress("DEPRECATION")
-            override fun onCharacteristicChanged(
-                gatt: BluetoothGatt,
-                characteristic: BluetoothGattCharacteristic
-            ) {
+            override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                    characteristic.value?.let { handleNotification(gatt, it) }
+                    characteristic.value?.let { handleNotify(gatt, it) }
                 }
             }
 
@@ -320,44 +374,25 @@ class GoveeBleManager(private val context: Context) {
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
-                Log.d(tag, "onCharacteristicWrite status=$status stage=$stage")
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    doneLatch.countDown()
-                    return
-                }
-                when (stage) {
-                    Stage.HANDSHAKE_STEP2 -> {
-                        // Some firmware doesn't send a reply to e702; proceed after short delay
-                        mainHandler.postDelayed({
-                            if (stage == Stage.HANDSHAKE_STEP2) {
-                                stage = Stage.SENDING_COMMANDS
-                                sendNextCommand(gatt)
-                            }
-                        }, 200L)
-                    }
-                    Stage.SENDING_COMMANDS -> {
-                        mainHandler.postDelayed({ sendNextCommand(gatt) }, 120L)
-                    }
-                    else -> {}
+                if (stage == HandshakeStage.HANDSHAKE_STEP2) {
+                    mainHandler.postDelayed({
+                        if (stage == HandshakeStage.HANDSHAKE_STEP2) markReady()
+                    }, 200L)
+                } else if (stage == HandshakeStage.READY) {
+                    writeAckLatch?.countDown()
                 }
             }
         }
 
-        try {
-            gattRef = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            doneLatch.await(timeoutSeconds, TimeUnit.SECONDS)
-        } catch (e: Exception) {
-            Log.e(tag, "BLE send exception: ${e.message}")
-        } finally {
-            cancelHandshakeTimeout()
-            try {
-                gattRef?.disconnect()
-                gattRef?.close()
-            } catch (_: Exception) {
-            }
-        }
+        sessionGatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        readyLatch.await(timeoutSeconds, TimeUnit.SECONDS)
+        cancelTimeout()
 
-        return succeeded
+        if (!sessionReady) {
+            closeSessionLocked()
+            return false
+        }
+        return true
     }
 
     @Suppress("DEPRECATION")
