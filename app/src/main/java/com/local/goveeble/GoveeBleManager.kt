@@ -230,6 +230,9 @@ class GoveeBleManager(private val context: Context) {
 
         val readyLatch = CountDownLatch(1)
         var stage = HandshakeStage.ENABLING_NOTIFY
+        var discoverStarted = false
+        var notifyStarted = false
+        var step1Started = false
         var timeoutRunnable: Runnable? = null
 
         fun cancelTimeout() {
@@ -246,6 +249,8 @@ class GoveeBleManager(private val context: Context) {
         }
 
         fun startStep1(gatt: BluetoothGatt) {
+            if (step1Started) return
+            step1Started = true
             val ch = sessionWriteChar ?: run {
                 readyLatch.countDown()
                 return
@@ -311,7 +316,10 @@ class GoveeBleManager(private val context: Context) {
                     return
                 }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    gatt.discoverServices()
+                    if (!discoverStarted) {
+                        discoverStarted = true
+                        gatt.discoverServices()
+                    }
                 }
             }
 
@@ -333,7 +341,8 @@ class GoveeBleManager(private val context: Context) {
                 }
                 sessionWriteChar = writeCh
 
-                if (notifyCh != null) {
+                if (notifyCh != null && !notifyStarted) {
+                    notifyStarted = true
                     gatt.setCharacteristicNotification(notifyCh, true)
                     val cccd = notifyCh.getDescriptor(cccdUuid)
                     if (cccd != null) {
@@ -343,7 +352,9 @@ class GoveeBleManager(private val context: Context) {
                         }
                     }
                 }
-                startStep1(gatt)
+                if (!notifyStarted) {
+                    startStep1(gatt)
+                }
             }
 
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
