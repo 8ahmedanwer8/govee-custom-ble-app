@@ -41,10 +41,11 @@ object GoveeProtocol {
     fun power(on: Boolean): ByteArray =
         buildPacket(0x01, if (on) 0x01 else 0x00)
 
-    /** Brightness percentage 0..100 (mapped to 0x00..0x64). */
+    /** Brightness percentage 0..100 mapped to H6008 0x00..0xFE (0..254) full scale. */
     fun brightness(percent: Int): ByteArray {
         val clamped = percent.coerceIn(0, 100)
-        return buildPacket(0x04, clamped)
+        val scaled = (clamped * 254) / 100
+        return buildPacket(0x04, scaled)
     }
 
     /** Direct RGB color (H6008 / H600B RGBWW bulbs use subcommand 0x0D). */
@@ -61,12 +62,24 @@ object GoveeProtocol {
         rgb(Color.red(colorInt), Color.green(colorInt), Color.blue(colorInt))
 
     /**
-     * Warm-to-Cool white (2700K..6500K) mapped to warm/cool RGB tint via 33 05 0D.
+     * Dedicated 800-lumen Warm-to-Cool White LEDs (2700K..6500K) via 33 05 0D:
+     * Bytes 3..5 = FF FF FF, Byte 6 = 0x01 (white temp mode),
+     * Bytes 7..8 = 16-bit big-endian Kelvin (0x0A8C = 2700K .. 0x1964 = 6500K).
      */
     fun whiteKelvin(kelvin: Int): ByteArray {
         val k = kelvin.coerceIn(2700, 6500)
-        val (r, g, b) = kelvinToRgb(k)
-        return rgb(r, g, b)
+        val kHi = (k shr 8) and 0xFF
+        val kLo = k and 0xFF
+        return buildPacket(
+            0x05,
+            0x0D,
+            0xFF,
+            0xFF,
+            0xFF,
+            0x01,
+            kHi,
+            kLo
+        )
     }
 
     /** Standard Tanner Helland Kelvin-to-RGB approximation. */
