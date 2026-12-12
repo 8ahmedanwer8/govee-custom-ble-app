@@ -45,10 +45,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekBrightness: SeekBar
     private lateinit var tvKelvinLabel: TextView
     private lateinit var seekKelvin: SeekBar
-    private lateinit var seekHue: SeekBar
+    private lateinit var colorWheel: ColorWheelView
+    private lateinit var viewColorPreview: View
     private lateinit var colorPresetsRow: LinearLayout
     private lateinit var timersContainer: LinearLayout
     private lateinit var tvEmptyTimers: TextView
+    private var lastWheelSendMs = 0L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -100,7 +102,8 @@ class MainActivity : AppCompatActivity() {
         seekBrightness = findViewById(R.id.seekBrightness)
         tvKelvinLabel = findViewById(R.id.tvKelvinLabel)
         seekKelvin = findViewById(R.id.seekKelvin)
-        seekHue = findViewById(R.id.seekHue)
+        colorWheel = findViewById(R.id.colorWheel)
+        viewColorPreview = findViewById(R.id.viewColorPreview)
         colorPresetsRow = findViewById(R.id.colorPresetsRow)
         timersContainer = findViewById(R.id.timersContainer)
         tvEmptyTimers = findViewById(R.id.tvEmptyTimers)
@@ -144,6 +147,8 @@ class MainActivity : AppCompatActivity() {
                     setStroke(2, Color.argb(90, 255, 255, 255))
                 }
                 setOnClickListener {
+                    colorWheel.setColor(colorInt)
+                    updateColorPreview(colorInt)
                     sendPackets(listOf(GoveeProtocol.rgb(colorInt)), "Color updated")
                 }
             }
@@ -191,15 +196,18 @@ class MainActivity : AppCompatActivity() {
             sendPackets(listOf(GoveeProtocol.whiteKelvin(6500)), "Daylight (6500K)")
         }
 
-        seekHue.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {}
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
-            override fun onStopTrackingTouch(sb: SeekBar?) {
-                val hue = (sb?.progress ?: 0).toFloat()
-                val color = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
-                sendPackets(listOf(GoveeProtocol.rgb(color)), "Custom color applied")
+        updateColorPreview(colorWheel.getCurrentColor())
+        colorWheel.onColorChanged = { colorInt, isFinal ->
+            updateColorPreview(colorInt)
+            val now = System.currentTimeMillis()
+            if (isFinal || now - lastWheelSendMs >= 160L) {
+                lastWheelSendMs = now
+                sendPackets(
+                    listOf(GoveeProtocol.rgb(colorInt)),
+                    String.format("Color #%06X", 0xFFFFFF and colorInt)
+                )
             }
-        })
+        }
     }
 
     private fun openScanDialog() {
@@ -403,6 +411,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvBulbName.text = name ?: "Govee Bulb"
             setStatus("Ready • $mac")
+        }
+    }
+
+    private fun updateColorPreview(colorInt: Int) {
+        viewColorPreview.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(colorInt)
+            setStroke(3, Color.argb(120, 255, 255, 255))
         }
     }
 
